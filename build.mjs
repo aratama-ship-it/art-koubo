@@ -274,7 +274,7 @@ try {
     // 国際的な活動に対応しうるか（海外公募向けの優先判定に使う）
     const intl = /海外|国際|アジア|欧|グローバル/.test(region + (g.amount || '') + (g.note || ''));
     return { id: g.id, name: g.name, funder: g.funder, region, deadline: g.deadline,
-             dlUrgent: g.dlUrgent && expiredDeadlineTimeOf(g, sortBaseDate) === null, partial: g.applicationStatus === 'partial',
+             dlUrgent: g.dlUrgent && expiredDeadlineTimeOf(g, sortBaseDate) === null, partial: g.applicationStatus === 'partial' && !g.applicationDeadlines?.every(date => date < sortBaseDate),
              amount: g.amount || '', genres: g.genres || [], isNational, prefSlug, intl };
   });
 } catch { GRANTS = []; }
