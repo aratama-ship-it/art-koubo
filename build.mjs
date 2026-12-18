@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expiredDeadlineTimeOf } from './lib/deadline-expiry.mjs';
+import { deadlineWindowOf } from './lib/deadline-expiry.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const OUTPUT_ROOT = process.env.BUILD_OUTPUT_DIR ? resolve(process.env.BUILD_OUTPUT_DIR) : ROOT;
@@ -73,8 +73,13 @@ const koubos = JSON.parse(readFileSync(join(ROOT, 'data/koubo.data.json'), 'utf8
 const expiredKoubos = [];
 for (const k of koubos) {
   if (!k.dlOpen) continue;
-  const deadlineTime = expiredDeadlineTimeOf(k, sortBaseDate);
-  if (deadlineTime === null) continue;
+  const window = deadlineWindowOf(k, sortBaseDate);
+  if (!window) continue;
+  if (referenceDate.getTime() < window.closesAt) {
+    k.closesAt = window.closesAt;
+    continue;
+  }
+  const deadlineTime = window.deadlineDay;
   k.dlOpen = false;
   k.dlExpired = true;
   k.dlExpiredAt = deadlineTime;
@@ -273,8 +278,12 @@ try {
     if (!/以外/.test(region)) for (const s of PREF_ORDER) if (region.includes(s)) { prefSlug = PREF_KEY[s]; break; }
     // 国際的な活動に対応しうるか（海外公募向けの優先判定に使う）
     const intl = /海外|国際|アジア|欧|グローバル/.test(region + (g.amount || '') + (g.note || ''));
+    const partial = g.applicationStatus === 'partial';
+    const timed = g.dlUrgent || (partial && (g.applicationDeadlines?.length || g.applicationClosesAt));
+    const closesAt = timed ? deadlineWindowOf(g, sortBaseDate)?.closesAt : null;
+    const active = closesAt == null || referenceDate.getTime() < closesAt;
     return { id: g.id, name: g.name, funder: g.funder, region, deadline: g.deadline,
-             dlUrgent: g.dlUrgent && expiredDeadlineTimeOf(g, sortBaseDate) === null, partial: g.applicationStatus === 'partial' && !g.applicationDeadlines?.every(date => date < sortBaseDate),
+             closesAt, dlUrgent: g.dlUrgent && active, partial: partial && active,
              amount: g.amount || '', genres: g.genres || [], isNational, prefSlug, intl };
   });
 } catch { GRANTS = []; }
@@ -438,7 +447,7 @@ function grantBlock(k) {
 <div class="t">${esc(g.name)}</div>
 <div class="m">${esc(g.funder)}</div>
 ${g.amount ? `<div class="a">${esc(g.amount)}</div>` : ''}
-<div class="gtags">${g.dlUrgent || g.partial ? `<span class="tag dl">${g.partial ? '一部受付' : '受付中'}</span>` : ''}<span class="tag">${esc(g.region)}</span>${note ? `<span class="tag glabel">${note}</span>` : ''}</div></a>`;
+<div class="gtags">${g.dlUrgent || g.partial ? `<span class="tag dl"${expiryAttrs(g, '受付終了')}>${g.partial ? '一部受付' : '受付中'}</span>` : ''}<span class="tag">${esc(g.region)}</span>${note ? `<span class="tag glabel">${note}</span>` : ''}</div></a>`;
 
   const r = relatedGrants(k);
   if (!r) {
@@ -673,7 +682,8 @@ ${body}
 <div class="foot-in">
 掲載情報の更新には時間差があります。締切・条件は変動するため、応募前に必ず各主催の最新の募集要項をご確認ください。<br>
 <a href="${rel}about.html">このサイトについて</a> ・ <a href="${rel}saved.html">あとで見る</a> ・ <a href="${rel}privacy.html">プライバシー</a> ・ <a href="${rel}disclaimer.html">免責事項・情報訂正</a>
-</div></footer>
+</div></footer>${body.includes('data-closes-at=') ? `
+<script src="${rel}assets/deadline-display.js"></script>` : ''}
 </body>
 </html>`;
 }
@@ -683,26 +693,38 @@ function statusTags(k) {
   const m = moneyOf(k);
   const primaryTag = primarySearchTagOf(k);
   t.push(`<span class="tag ${m.cls}">${m.label}</span>`);
-  if (k.dlOpen) t.push('<span class="tag dl">受付中</span>');
+  if (k.dlOpen) t.push(`<span class="tag dl"${expiryAttrs(k, '受付終了')}>受付中</span>`);
   else if (k.applicationStatus === 'inquiry') t.push('<span class="tag">要確認</span>');
   else if (k.applicationStatus === 'closed' || k.dlExpired) t.push('<span class="tag">受付終了</span>');
-  if (k.dlOpen) t.push(`<span class="tag dl">締切: ${esc(displayDeadline(k))}</span>`);
+  if (k.dlOpen) t.push(`<span class="tag dl"${expiryAttrs(k, displayDeadline(k, true))}>締切: ${esc(displayDeadline(k))}</span>`);
   else t.push(`<span class="tag">${esc(displayDeadline(k))}</span>`);
   t.push(`<span class="tag">${esc(primaryTag.label)}</span>`);
   return t.join('');
 }
-function displayDeadline(k) {
-  if (!k.dlExpired) return k.deadline;
+function displayDeadline(k, expired = k.dlExpired) {
+  if (!expired) return k.deadline;
   const s = String(k.deadline);
   const replaced = s.replace(/^★?\s*(?:受付中|募集中|次回募集)/, '受付終了');
   if (replaced !== s) return replaced;
   return `受付終了 ／ ${s}`;
 }
-function gitem(k, rel, searchable = false) {
+function expiryAttrs(item, endedText) {
+  if (!item.closesAt) return '';
+  const replacement = endedText === undefined ? '' : ` data-ended-text="${esc(endedText)}"`;
+  return ` data-closes-at="${item.closesAt}"${replacement}`;
+}
+
+function openCards(items, rel, limit = Infinity) {
+  const cards = items.map((item, i) => gitem(item, rel, false, i >= limit)).join('');
+  return `<div data-open-list${Number.isFinite(limit) ? ` data-limit="${limit}"` : ''}>${cards}</div>
+<p class="note" data-empty-open${items.length ? ' hidden' : ''}>現在受付中の公募はありません。</p>`;
+}
+
+function gitem(k, rel, searchable = false, hidden = false) {
   const searchAttrs = searchable
     ? ` data-search="${esc(searchTextOf(k))}" data-search-tags="${esc(searchTagsOf(k).join(' '))}"`
     : '';
-  return `<div class="gitem-wrap"${searchAttrs}><a class="gitem" href="${rel}koubo/${k.id}.html">
+  return `<div class="gitem-wrap"${expiryAttrs(k)}${hidden ? ' hidden' : ''}${searchAttrs}><a class="gitem" href="${rel}koubo/${k.id}.html">
 <div class="t">${esc(k.name)}</div>
 <div class="m">${esc(k.organizer)} ・ ${esc(k.region)}</div>
 <div class="tags">${statusTags(k)}</div></a>
@@ -759,8 +781,7 @@ function write(rel, html) {
 
 // ---- トップ ----
 {
-  const homeOpenKoubos = openKoubos.slice(0, 12);
-  const openList = homeOpenKoubos.map((k) => gitem(k, '')).join('') || '<p class="note">現在受付中の公募はありません。次回募集の目安は各カードでご確認ください。</p>';
+  const featuredCount = Math.min(12, openKoubos.length);
   const moneyTiles = ['reward', 'free', 'paid', 'unknown'].map((key) => {
     const n = koubos.filter((k) => (k.money || 'unknown') === key).length;
     if (!n) return '';
@@ -790,9 +811,9 @@ ${CHIHO.map(([label, prefs]) => `<div class="prefgroup"><div class="gh">${label}
   const deadlinePane = `
 <p class="note" style="margin:2px 0 12px">締切・募集状況から探す。締切済みも「次回募集の目安」として掲載しています。</p>
 <div class="regionbar">
-<a class="pref" href="calendar.html" style="font-size:14px;padding:9px 16px">受付中（${openKoubos.length}件）</a>
+<a class="pref" href="calendar.html" style="font-size:14px;padding:9px 16px">受付中（<span data-count="open">${openKoubos.length}</span>件）</a>
 <a class="pref" href="calendar.html#inquiry" style="font-size:14px;padding:9px 16px">要確認（${inquiryKoubos.length}件）</a>
-<a class="pref" href="calendar.html#past" style="font-size:14px;padding:9px 16px">締切済み・次回待ち（${otherKoubos.length}件）</a>
+<a class="pref" href="calendar.html#past" style="font-size:14px;padding:9px 16px">締切済み・次回待ち（<span data-count="past">${otherKoubos.length}</span>件）</a>
 </div>
 <p><a class="cta" href="calendar.html">締切・募集状況の一覧を見る →</a></p>`;
   const body = `
@@ -804,7 +825,7 @@ ${CHIHO.map(([label, prefs]) => `<div class="prefgroup"><div class="gh">${label}
 </div>
 <div class="stat home-stat">
 <div><div class="n">${koubos.length}</div><div class="l">収録公募</div></div>
-<div><div class="n">${openKoubos.length}</div><div class="l">受付中</div></div>
+<div><div class="n"><span data-count="open">${openKoubos.length}</span></div><div class="l">受付中</div></div>
 <div><div class="n">${koubos.filter((k) => k.money === 'reward').length}</div><div class="l">報酬・賞金・制作支援あり</div></div>
 <a class="stat-sister" href="${SISTER_URL}" target="_blank" rel="noopener"><span class="stat-sister-kicker">姉妹サイト</span><span class="stat-sister-name">助成ものさしへ →</span></a>
 </div>
@@ -819,10 +840,10 @@ ${searchForm()}
 <div class="tabpane hidden" id="tab-region">${regionPane}</div>
 <div class="tabpane hidden" id="tab-deadline">${deadlinePane}</div>
 
-<h2>受付中の公募（締切が近い${homeOpenKoubos.length}件）</h2>
+<h2>受付中の公募（締切が近い<span data-count="featured">${featuredCount}</span>件）</h2>
 <p class="note" style="margin-top:-7px">トップでは締切が近い順に一部を掲載しています。</p>
-${openList}
-${openKoubos.length > homeOpenKoubos.length ? `<p><a class="cta" href="calendar.html">受付中の公募をすべて見る（${openKoubos.length}件）→</a></p>` : ''}
+${openCards(openKoubos, '', 12)}
+${openKoubos.length > featuredCount ? `<p data-more-open><a class="cta" href="calendar.html">受付中の公募をすべて見る（<span data-count="open">${openKoubos.length}</span>件）→</a></p>` : ''}
 <div class="discl">これは開発中のプロトタイプです。掲載は募集要項の事実項目に基づく参考情報で、採択・出演を保証するものではありません。応募前に必ず各主催の最新要項をご確認ください。「お金の向き」は主催が明示していない場合「費用は要確認」としています。</div>
 <script>
 document.querySelectorAll('.tab').forEach(function(b){b.onclick=function(){
@@ -903,13 +924,13 @@ apply();
 {
   const body = `<h1>締切・募集状況</h1>
 <p class="lede">「受付中」と「締切済み・次回募集の目安」を一覧。受付中は締切が近い順で、日付を特定できない随時募集などはその後に表示します。</p>
-<h2>受付中（${openKoubos.length}）</h2>
-${openKoubos.map((k) => gitem(k, '')).join('') || '<p class="note">現在受付中の公募はありません。</p>'}
+<h2>受付中（<span data-count="open">${openKoubos.length}</span>）</h2>
+${openCards(openKoubos, '')}
 <h2 id="inquiry">要確認（${inquiryKoubos.length}）</h2>
 <p class="note">現在応募できるかは、各公募の詳細にある主催者窓口へお問い合わせください。</p>
 ${inquiryKoubos.map((k) => gitem(k, '')).join('')}
-<h2 id="past">締切済み・次回募集待ち（${otherKoubos.length}）</h2>
-${otherKoubos.map((k) => gitem(k, '')).join('')}`;
+<h2 id="past">締切済み・次回募集待ち（<span data-count="past">${otherKoubos.length}</span>）</h2>
+<div data-past-list>${otherKoubos.map((k) => gitem(k, '')).join('')}</div>`;
   write('calendar.html', layout({ title: `締切・募集状況｜${SITE_NAME}`, desc: `舞台芸術公募の受付中・締切済み・次回募集の目安を一覧。`, rel: '', active: 'calendar', body }));
 }
 
@@ -919,7 +940,7 @@ for (const b of BUCKETS) {
   const open = list.filter((k) => k.dlOpen);
   const body = `<h1>${b.label}のアート公募（${list.length}件）</h1>
 <p class="lede">${b.label}で応募できる舞台芸術の公募。受付中・締切が近い順で、締切・お金の向き・応募資格を掲載しています。</p>
-${open.length ? `<h2>受付中（${open.length}）</h2>${open.map((k) => gitem(k, '../')).join('')}` : ''}
+${open.length ? `<h2>受付中（<span data-count="open">${open.length}</span>）</h2>${openCards(open, '../')}` : ''}
 <h2>公募一覧</h2>
 ${list.map((k) => gitem(k, '../')).join('')}
 <p class="note"><a href="../koubo.html">← 全地域の一覧に戻る</a></p>`;
@@ -950,7 +971,7 @@ for (const k of koubos) {
 <button class="save-toggle save-inline" type="button" data-save-id="${esc(k.id)}" data-save-name="${esc(k.name)}" aria-pressed="false">☆ あとで見る</button>
 <div class="card">
 <div class="kv"><div class="k">お金の向き</div><div class="v"><span class="tag ${m.cls}">${m.label}</span> ${esc(k.moneyLabel)}</div></div>
-<div class="kv"><div class="k">締切・募集状況</div><div class="v">${esc(displayDeadline(k))}</div></div>
+<div class="kv"><div class="k">締切・募集状況</div><div class="v"${expiryAttrs(k, displayDeadline(k, true))}>${esc(displayDeadline(k))}</div></div>
 <div class="kv"><div class="k">種別・ジャンル</div><div class="v">${esc(k.type)}／${(k.genres || []).map(esc).join('・')}</div></div>
 <div class="kv"><div class="k">主な応募条件</div><ul class="cond">${(k.conditions || []).map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
 ${k.note ? `<p class="note">ℹ️ ${esc(k.note)}</p>` : ''}
@@ -969,7 +990,7 @@ ${related.length ? `<h2>${esc(bucketOf(k.region).label)}の他の公募</h2>${re
 {
   const savedData = JSON.stringify(koubos.map((k) => ({
     id: String(k.id), name: k.name, organizer: k.organizer, region: k.region,
-    deadline: k.deadline, money: moneyOf(k).label, type: k.type,
+    deadline: displayDeadline(k), closesAt: k.closesAt, money: moneyOf(k).label, type: k.type,
   }))).replace(/</g, '\\u003c');
   const body = `<h1>あとで見る・比較</h1>
 <p class="lede">気になる公募を一時保存し、開催地・締切・お金の向き・種別を横に並べて比べられます。</p>
@@ -981,7 +1002,7 @@ ${related.length ? `<h2>${esc(bucketOf(k.region).label)}の他の公募</h2>${re
 <script>
 (()=>{const records=JSON.parse(document.getElementById('saved-data').textContent);const byId=new Map(records.map((item)=>[String(item.id),item]));const list=document.getElementById('saved-list');const empty=document.getElementById('saved-empty');const summary=document.getElementById('saved-summary');const clear=document.getElementById('saved-clear');
 const escapeHtml=(value)=>String(value??'').replace(/[&<>\"]/g,(char)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[char]));
-function render(){const ids=window.MonosashiSaved.get();const items=ids.map((id)=>byId.get(String(id))).filter(Boolean);summary.textContent=items.length?items.length+'件を保存しています':'保存は0件です';empty.hidden=items.length!==0;clear.hidden=items.length===0;list.innerHTML=items.map((item)=>'<article class="saved-card"><h2><a href="koubo/'+escapeHtml(item.id)+'.html">'+escapeHtml(item.name)+'</a></h2><p class="saved-meta">'+escapeHtml(item.organizer)+' ・ '+escapeHtml(item.region)+'</p><dl class="saved-fields"><dt>締切</dt><dd>'+escapeHtml(item.deadline)+'</dd><dt>お金の向き</dt><dd>'+escapeHtml(item.money)+'</dd><dt>種別</dt><dd>'+escapeHtml(item.type)+'</dd></dl><div class="saved-actions"><a href="koubo/'+escapeHtml(item.id)+'.html">詳細を見る</a><button class="save-toggle" type="button" data-save-id="'+escapeHtml(item.id)+'" data-save-name="'+escapeHtml(item.name)+'" aria-pressed="true">★</button></div></article>').join('');window.MonosashiSaved.sync()}
+function render(){const ids=window.MonosashiSaved.get();const items=ids.map((id)=>byId.get(String(id))).filter(Boolean);summary.textContent=items.length?items.length+'件を保存しています':'保存は0件です';empty.hidden=items.length!==0;clear.hidden=items.length===0;list.innerHTML=items.map((item)=>'<article class="saved-card"><h2><a href="koubo/'+escapeHtml(item.id)+'.html">'+escapeHtml(item.name)+'</a></h2><p class="saved-meta">'+escapeHtml(item.organizer)+' ・ '+escapeHtml(item.region)+'</p><dl class="saved-fields"><dt>締切</dt><dd'+(item.closesAt ? ' data-closes-at="'+item.closesAt+'" data-ended-text="受付終了 ／ '+escapeHtml(item.deadline)+'"' : '')+'>'+escapeHtml(item.deadline)+'</dd><dt>お金の向き</dt><dd>'+escapeHtml(item.money)+'</dd><dt>種別</dt><dd>'+escapeHtml(item.type)+'</dd></dl><div class="saved-actions"><a href="koubo/'+escapeHtml(item.id)+'.html">詳細を見る</a><button class="save-toggle" type="button" data-save-id="'+escapeHtml(item.id)+'" data-save-name="'+escapeHtml(item.name)+'" aria-pressed="true">★</button></div></article>').join('');window.MonosashiSaved.sync();window.dispatchEvent(new Event('monosashi:deadlines'))}
 clear.addEventListener('click',()=>{window.MonosashiSaved.set([]);window.dispatchEvent(new CustomEvent('monosashi:saved'))});window.addEventListener('monosashi:saved',render);render()})();
 </script>`;
   write('saved.html', layout({ title: `あとで見る・比較｜${SITE_NAME}`, desc: `気になる身体芸術の公募を端末内に保存し、開催地・締切・お金の向き・種別を比較できます。`, rel: '', active: 'saved', body }));
